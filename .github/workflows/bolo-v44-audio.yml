@@ -1,0 +1,76 @@
+name: BOLO V4.4 Complete Neural Audio
+
+on:
+  push:
+    branches:
+      - agent/bolo-v44-audio
+  workflow_dispatch:
+
+jobs:
+  audio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate exact neural speech
+        run: |
+          python -m pip install --quiet edge-tts
+          python - <<'PY'
+          import asyncio, json
+          from pathlib import Path
+          import edge_tts
+
+          src = Path('tmp/bolo-v44/missing119.json')
+          entries = json.loads(src.read_text(encoding='utf-8'))
+          assert len(entries) == 119, len(entries)
+          root = Path('generated')
+          sem = asyncio.Semaphore(4)
+
+          async def one(e):
+              voice = 'gu-IN-DhwaniNeural' if e['l'] == 'g' else 'ur-PK-UzmaNeural'
+              out = root / e['p']
+              out.parent.mkdir(parents=True, exist_ok=True)
+              last = None
+              async with sem:
+                  for attempt in range(4):
+                      try:
+                          await edge_tts.Communicate(e['t'], voice).save(str(out))
+                          if out.exists() and out.stat().st_size > 1000:
+                              return
+                      except Exception as ex:
+                          last = ex
+                      await asyncio.sleep(1.5 * (attempt + 1))
+              raise RuntimeError(f"failed: {e['l']} {e['t']} -> {e['p']}: {last}")
+
+          async def main():
+              await asyncio.gather(*(one(e) for e in entries))
+              bad=[]
+              for e in entries:
+                  p=root/e['p']
+                  if not p.exists() or p.stat().st_size <= 1000:
+                      bad.append(e['p'])
+              if bad:
+                  raise RuntimeError(f'missing/invalid {len(bad)}: {bad[:10]}')
+              print(f'VERIFIED {len(entries)}/119 exact neural clips')
+
+          asyncio.run(main())
+          PY
+
+      - name: Verify artifact count
+        run: |
+          test "$(find generated/audio/v44 -type f -name '*.mp3' | wc -l)" -eq 119
+          du -sh generated/audio/v44
+
+      - name: Upload neural audio
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOLO_V44_MISSING_NEURAL_AUDIO
+          path: generated/audio/v44
+          if-no-files-found: error
+          retention-days: 7
