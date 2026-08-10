@@ -15,13 +15,29 @@ jobs:
 
       - name: Download verified V4.3 source
         env:
-          SOURCE_URL: "https://sdmntprnorthcentralus.oaiusercontent.com/files/00000000-15f0-822f-b734-4a38b3d3ec75/raw?se=2026-08-10T17%3A48%3A38Z&sp=r&sv=2026-02-06&sr=b&scid=75df57f2-721a-554b-9e76-f35c3c0e6dc9&skoid=38550de5-1fab-49d1-9ebb-83af5557cc43&sktid=a48cca56-e6da-484e-a814-9c849652bcb3&skt=2026-08-10T11%3A42%3A45Z&ske=2026-08-11T11%3A42%3A45Z&sks=b&skv=2026-02-06&sig=ZAflhkVqLakBk1FNvgZRIiPP6Rerv7vIaEjgJLIfjU0%3D"
+          SOURCE_URL: "https://sdmntpreastus2.oaiusercontent.com/files/00000000-6ce8-81f6-a225-70b8c2ccfb66/raw?se=2026-08-10T17%3A53%3A54Z&sp=r&sv=2026-02-06&sr=b&scid=098f302b-03ca-5ca8-8001-ebbdf10c52e5&skoid=38550de5-1fab-49d1-9ebb-83af5557cc43&sktid=a48cca56-e6da-484e-a814-9c849652bcb3&skt=2026-08-09T22%3A45%3A47Z&ske=2026-08-10T22%3A45%3A47Z&sks=b&skv=2026-02-06&sig=ywa/I7LhD4qiAmzO5g6dQpKnExu2Z%2BXFZc6pTgYVy60%3D"
         run: |
           set -euo pipefail
           curl --fail --location --retry 3 "$SOURCE_URL" -o /tmp/bolo43.zip
           echo "1bfcd8ea2e62a4c81237265f9ee9062145b2635d627204ffa283ab6383839367  /tmp/bolo43.zip" | sha256sum -c -
           mkdir -p /tmp/bolo43
           unzip -q /tmp/bolo43.zip -d /tmp/bolo43
+
+      - name: Apply verified V4.3 compile fix
+        working-directory: /tmp/bolo43
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('app/src/main/java/ca/bolo/quest/family/speak/MainActivity.java')
+          s = p.read_text(encoding='utf-8')
+          old = 'main.post(() -> stopRecording(true));'
+          new = 'main.post(() -> MainActivity.this.stopRecording(true));'
+          if s.count(old) != 1:
+              raise SystemExit(f'Expected exactly one recording bridge target, found {s.count(old)}')
+          p.write_text(s.replace(old, new), encoding='utf-8')
+          print('Applied MainActivity outer-method qualification fix')
+          PY
+          grep -F "MainActivity.this.stopRecording(true)" app/src/main/java/ca/bolo/quest/family/speak/MainActivity.java
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
@@ -49,30 +65,27 @@ jobs:
           root = Path('app/src/main/assets')
           manifest = json.loads((root / 'neural_audio_manifest.json').read_text(encoding='utf-8'))
           entries = manifest['entries']
+          sem = asyncio.Semaphore(4)
 
-          async def main():
-              made = 0
-              for i, e in enumerate(entries, 1):
-                  out = root / e['path']
-                  if out.exists() and out.stat().st_size > 1000:
-                      continue
-                  out.parent.mkdir(parents=True, exist_ok=True)
+          async def make_one(e):
+              out = root / e['path']
+              if out.exists() and out.stat().st_size > 1000:
+                  return False
+              out.parent.mkdir(parents=True, exist_ok=True)
+              async with sem:
                   last = None
                   for attempt in range(3):
                       try:
                           await edge_tts.Communicate(e['text'], e['voice']).save(str(out))
                           if out.exists() and out.stat().st_size > 1000:
-                              made += 1
-                              last = None
-                              break
+                              return True
                       except Exception as ex:
                           last = ex
                           await asyncio.sleep(1.5 * (attempt + 1))
-                  if last is not None or not out.exists() or out.stat().st_size <= 1000:
-                      raise RuntimeError(f"Audio generation failed for {e['path']}: {last}")
-                  if i % 20 == 0:
-                      print(f"audio {i}/{len(entries)}")
+                  raise RuntimeError(f"Audio generation failed for {e['path']}: {last}")
 
+          async def main():
+              made = sum(await asyncio.gather(*(make_one(e) for e in entries)))
               missing = [e['path'] for e in entries if not (root / e['path']).exists() or (root / e['path']).stat().st_size <= 1000]
               if missing:
                   raise RuntimeError(f"Missing/invalid audio: {missing[:10]}")
