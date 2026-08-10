@@ -1,0 +1,117 @@
+name: BOLO Quest V4.3 Fresh APK
+
+on:
+  push:
+    branches:
+      - agent/bolo-v43-fresh-build
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download verified V4.3 source
+        env:
+          SOURCE_URL: "https://sdmntprnorthcentralus.oaiusercontent.com/files/00000000-15f0-822f-b734-4a38b3d3ec75/raw?se=2026-08-10T17%3A48%3A38Z&sp=r&sv=2026-02-06&sr=b&scid=75df57f2-721a-554b-9e76-f35c3c0e6dc9&skoid=38550de5-1fab-49d1-9ebb-83af5557cc43&sktid=a48cca56-e6da-484e-a814-9c849652bcb3&skt=2026-08-10T11%3A42%3A45Z&ske=2026-08-11T11%3A42%3A45Z&sks=b&skv=2026-02-06&sig=ZAflhkVqLakBk1FNvgZRIiPP6Rerv7vIaEjgJLIfjU0%3D"
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 "$SOURCE_URL" -o /tmp/bolo43.zip
+          echo "1bfcd8ea2e62a4c81237265f9ee9062145b2635d627204ffa283ab6383839367  /tmp/bolo43.zip" | sha256sum -c -
+          mkdir -p /tmp/bolo43
+          unzip -q /tmp/bolo43.zip -d /tmp/bolo43
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Complete 200 neural audio clips
+        working-directory: /tmp/bolo43
+        run: |
+          python -m pip install --quiet edge-tts
+          python - <<'PY'
+          import asyncio, json
+          from pathlib import Path
+          import edge_tts
+
+          root = Path('app/src/main/assets')
+          manifest = json.loads((root / 'neural_audio_manifest.json').read_text(encoding='utf-8'))
+          entries = manifest['entries']
+
+          async def main():
+              made = 0
+              for i, e in enumerate(entries, 1):
+                  out = root / e['path']
+                  if out.exists() and out.stat().st_size > 1000:
+                      continue
+                  out.parent.mkdir(parents=True, exist_ok=True)
+                  last = None
+                  for attempt in range(3):
+                      try:
+                          await edge_tts.Communicate(e['text'], e['voice']).save(str(out))
+                          if out.exists() and out.stat().st_size > 1000:
+                              made += 1
+                              last = None
+                              break
+                      except Exception as ex:
+                          last = ex
+                          await asyncio.sleep(1.5 * (attempt + 1))
+                  if last is not None or not out.exists() or out.stat().st_size <= 1000:
+                      raise RuntimeError(f"Audio generation failed for {e['path']}: {last}")
+                  if i % 20 == 0:
+                      print(f"audio {i}/{len(entries)}")
+
+              missing = [e['path'] for e in entries if not (root / e['path']).exists() or (root / e['path']).stat().st_size <= 1000]
+              if missing:
+                  raise RuntimeError(f"Missing/invalid audio: {missing[:10]}")
+              print(f"Neural audio verified: {len(entries)}/{len(entries)}; generated now: {made}")
+
+          asyncio.run(main())
+          PY
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Build release APK
+        working-directory: /tmp/bolo43
+        run: gradle clean assembleRelease --no-daemon --stacktrace
+
+      - name: Fresh-sign and verify APK
+        working-directory: /tmp/bolo43
+        run: |
+          set -euo pipefail
+          UNSIGNED="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -s "$UNSIGNED"
+          PASS="Bolo43-$(openssl rand -hex 18)"
+          keytool -genkeypair -noprompt -keystore /tmp/bolo43-fresh.jks -storepass "$PASS" -keypass "$PASS" -alias bolo43fresh -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=BOLO Quest V4.3 Fresh,O=BOLO Quest,C=CA"
+          BT="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" /tmp/BOLO_Quest_v4_3_FRESH_aligned.apk
+          "$BT/apksigner" sign --ks /tmp/bolo43-fresh.jks --ks-key-alias bolo43fresh --ks-pass "pass:$PASS" --key-pass "pass:$PASS" --out /tmp/BOLO_Quest_v4_3_FRESH.apk /tmp/BOLO_Quest_v4_3_FRESH_aligned.apk
+          "$BT/apksigner" verify --verbose --print-certs /tmp/BOLO_Quest_v4_3_FRESH.apk
+          "$BT/zipalign" -c -v 4 /tmp/BOLO_Quest_v4_3_FRESH.apk
+          test -s /tmp/BOLO_Quest_v4_3_FRESH.apk
+          sha256sum /tmp/BOLO_Quest_v4_3_FRESH.apk | tee /tmp/BOLO_Quest_v4_3_FRESH.sha256
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOLO_Quest_v4_3_FRESH_APK
+          path: |
+            /tmp/BOLO_Quest_v4_3_FRESH.apk
+            /tmp/BOLO_Quest_v4_3_FRESH.sha256
+          if-no-files-found: error
+          retention-days: 7
